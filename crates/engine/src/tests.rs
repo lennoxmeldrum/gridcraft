@@ -494,6 +494,52 @@ fn an_incomplete_formula_is_refused_with_an_error_about_what_was_typed() {
 }
 
 #[test]
+fn csv_save_keeps_imported_trailing_fields_until_columns_are_deleted() {
+    const SOURCE: &str = "First;Second;\r\nOriginal;keep;\r\n";
+    let mut s = s();
+    s.execute("file.open", json!({"name": "source.csv", "base64": crate::io::base64_encode(SOURCE.as_bytes())})).unwrap();
+    let save = |s: &mut Session, format| {
+        let reply = s.execute("file.saveBytes", json!({"format": format})).unwrap();
+        String::from_utf8(crate::io::base64_decode(reply["base64"].as_str().unwrap()).unwrap()).unwrap()
+    };
+    s.execute("cell.set", json!({"cell": "A2", "input": "EDITADO"})).unwrap();
+    assert_eq!(save(&mut s, "csv"), "First;Second;\r\nEDITADO;keep;\r\n");
+    assert_eq!(save(&mut s, "tsv"), "First\tSecond\r\nEDITADO\tkeep\r\n");
+
+    s.execute("cell.set", json!({"cell": "D2", "input": "wide"})).unwrap();
+    assert_eq!(save(&mut s, "csv"), "First;Second;;\r\nEDITADO;keep;;wide\r\n");
+    s.execute("edit.clearContents", json!({"range": "D2"})).unwrap();
+    assert_eq!(save(&mut s, "csv"), "First;Second;\r\nEDITADO;keep;\r\n");
+    s.execute("edit.clearContents", json!({"range": "B2"})).unwrap();
+    assert_eq!(save(&mut s, "csv"), "First;Second;\r\nEDITADO;;\r\n");
+
+    s.execute("home.insertColumns", json!({"cols": "B:B"})).unwrap();
+    assert_eq!(save(&mut s, "csv"), "First;;Second;\r\nEDITADO;;;\r\n");
+    s.execute("home.deleteColumns", json!({"cols": "B:B,D:D"})).unwrap();
+    assert_eq!(save(&mut s, "csv"), "First;Second\r\nEDITADO;\r\n");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(save(&mut s, "csv"), "First;;Second;\r\nEDITADO;;;\r\n");
+}
+
+#[test]
+fn csv_save_keeps_empty_trailing_fields_when_the_first_value_is_entered() {
+    use crate::io::{base64_decode, base64_encode};
+
+    for (source, min_columns, expected) in [(";;\r\n", 3, "x;;\r\n"), ("\r\n", 0, "x\r\n"), ("", 0, "x\r\n")] {
+        let mut s = s();
+        s.execute("file.open", json!({"name": "source.csv", "base64": base64_encode(source.as_bytes())})).unwrap();
+        let sheet = s.doc().unwrap().wb.active().unwrap();
+        assert!(sheet.used_range().is_none(), "{source:?}");
+        assert_eq!(sheet.csv_min_columns, min_columns, "{source:?}");
+        let empty = s.execute("file.saveBytes", json!({"format": "csv"})).unwrap();
+        assert_eq!(empty["bytes"], json!(0), "{source:?}");
+        s.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
+        let saved = s.execute("file.saveBytes", json!({"format": "csv"})).unwrap();
+        assert_eq!(base64_decode(saved["base64"].as_str().unwrap()).unwrap(), expected.as_bytes(), "{source:?}");
+    }
+}
+
+#[test]
 fn undo_redo() {
     let mut s = s();
     s.execute("cell.set", json!({"cell": "A1", "input": "1"})).unwrap();
@@ -4114,6 +4160,51 @@ fn chart_data(s: &mut Session) {
 }
 
 #[test]
+fn new_charts_paint_theme_colors_and_keep_explicit_series_colors_after_saving() {
+    use gridcraft_chart::{ApproxMeasure, Prim, Rgba, render, resolve, series_color};
+    use gridcraft_model::{Chart, Color, Workbook};
+
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Month", "Plan", "Actual"], ["Jan", 4, 7], ["Feb", 6, 3]]})).unwrap();
+    s.execute("insert.chart", json!({"type": "column", "range": "A1:C3"})).unwrap();
+
+    let assert_fills = |wb: &Workbook, chart: &Chart, expected: [Rgba; 2]| {
+        let data = resolve(wb, wb.active_sheet(), chart);
+        assert_eq!(data.series.iter().map(|s| s.color).collect::<Vec<_>>(), expected);
+        let prims = render(chart, &data, 400.0, 300.0, &ApproxMeasure);
+        for color in expected {
+            assert!(prims.iter().any(|p| matches!(p, Prim::Rect { fill: Some(fill), .. } if *fill == color)), "{color:?} was not painted");
+        }
+    };
+
+    let wb = &s.doc().unwrap().wb;
+    let chart = &wb.active().unwrap().charts[0];
+    let theme_colors = [series_color(&wb.theme, 0), series_color(&wb.theme, 1)];
+    assert_ne!(theme_colors[0], theme_colors[1]);
+    assert_fills(wb, chart, theme_colors);
+
+    // An explicitly selected grayscale style must still keep its own palette.
+    let mut grayscale = chart.clone();
+    grayscale.style = 1;
+    let gray = resolve(wb, wb.active_sheet(), &grayscale);
+    assert!(gray.series.iter().all(|s| s.color[0] == s.color[1] && s.color[1] == s.color[2]));
+
+    let custom = "#B12769";
+    let expected = [[0xB1, 0x27, 0x69, 0xFF], theme_colors[1]];
+    s.execute("chart.formatSelection", json!({"series": 0, "color": custom})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    let chart = &wb.active().unwrap().charts[0];
+    assert_eq!(chart.series[0].color, Color::from_hex(custom));
+    assert_fills(wb, chart, expected);
+
+    reopen(&mut s);
+    let wb = &s.doc().unwrap().wb;
+    let chart = &wb.active().unwrap().charts[0];
+    assert_eq!(chart.series[0].color, Color::from_hex(custom));
+    assert_fills(wb, chart, expected);
+}
+
+#[test]
 fn every_chart_kind_survives_xlsx() {
     use gridcraft_model::ChartKind;
     let kinds = [
@@ -5611,6 +5702,74 @@ fn line_sizes_and_freeze_panes_take_a_sheet() {
     assert!(s.execute("home.columnWidth", json!({"sheet": "Sheet1", "cols": "Data!B:B", "width": 10})).is_err());
     assert!(s.execute("home.rowHeight", json!({"rows": "Nope!1:1", "height": 10})).is_err());
     assert_eq!(sheet(&s, 0), before);
+}
+
+#[test]
+fn xlsx_roundtrip_keeps_unedited_column_widths_and_writes_resizes() {
+    use std::io::{Cursor, Read, Write};
+
+    let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <sheetFormatPr defaultRowHeight="15" defaultColWidth="9"/>
+        <cols>
+            <col min="1" max="6" width="8.36328125" customWidth="1"/>
+            <col min="7" max="7" width="9.26953125" customWidth="1"/>
+            <col min="8" max="8" width="8.3671875" customWidth="1"/>
+            <col min="9" max="9" width="8.36328125" customWidth="1"/>
+        </cols>
+        <sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>
+    </worksheet>"#;
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    let seed = gridcraft_xlsx::write_xlsx(&gridcraft_model::Workbook::new()).unwrap();
+    let mut originals = zip::ZipArchive::new(Cursor::new(seed)).unwrap();
+    let mut package = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..originals.len() {
+        let mut part = originals.by_index(index).unwrap();
+        let name = part.name().unwrap().into_owned();
+        package.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        if name == SHEET {
+            package.write_all(worksheet.as_bytes()).unwrap();
+        } else {
+            std::io::copy(&mut part, &mut package).unwrap();
+        }
+    }
+    let input = package.finish().unwrap().into_inner();
+    let mut s = s();
+    s.execute("file.open", json!({"name": "widths.xlsx", "base64": crate::io::base64_encode(&input)})).unwrap();
+
+    let saved_sheet = |s: &mut Session| {
+        let saved = s.execute("file.saveBytes", json!({"format": "xlsx"})).unwrap();
+        let bytes = crate::io::base64_decode(saved["base64"].as_str().unwrap()).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        archive.by_name(SHEET).unwrap().read_to_string(&mut xml).unwrap();
+        xml
+    };
+    let assert_col = |xml: &str, first, last, width| {
+        let tag = format!(r#"<col min="{first}" max="{last}" width="{width}" customWidth="1""#);
+        assert!(xml.contains(&tag), "{tag} is missing from {xml}");
+    };
+    let original = saved_sheet(&mut s);
+    assert!(original.contains(r#"defaultColWidth="9""#), "{original}");
+    assert_col(&original, 1, 6, "8.36328125");
+    assert_col(&original, 7, 7, "9.26953125");
+    assert_col(&original, 8, 8, "8.3671875");
+    assert_col(&original, 9, 9, "8.36328125");
+
+    s.execute("home.columnWidth", json!({"cols": "C:C", "width": 100})).unwrap();
+    let resized = saved_sheet(&mut s);
+    assert_col(&resized, 1, 2, "8.36328125");
+    assert_col(&resized, 3, 3, "14.28125");
+    assert_col(&resized, 4, 6, "8.36328125");
+    assert_col(&resized, 7, 7, "9.26953125");
+    assert!(resized.contains(r#"defaultColWidth="9""#), "{resized}");
+
+    // Even an explicit width edit to the displayed pixel width replaces the imported number.
+    s.execute("home.columnWidth", json!({"cols": "H:H", "width": 59})).unwrap();
+    s.execute("home.defaultWidth", json!({"width": 63})).unwrap();
+    let edited = saved_sheet(&mut s);
+    assert!(edited.contains(r#"defaultColWidth="9.00390625""#), "{edited}");
+    assert_col(&edited, 8, 8, "8.421875");
+    assert_col(&edited, 9, 9, "8.36328125");
 }
 
 #[test]

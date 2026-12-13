@@ -28,8 +28,8 @@ below) once upstream moves to that commit.
 | C1 | Charts turn egui's new `Shape::PaintChunk` like any nested shapes | egui 07c20531 (DeckCraft's, 30 Nov 2026) |
 
 Upstream's own workflows are disabled in this fork (Actions › each workflow › Disable): they need
-storytold's secrets and shared actions. Only `sync-upstream.yml` runs: daily, it mirrors upstream
-`main` and merges it into `wordcell`. When the merge conflicts only with a compat commit (below),
+storytold's secrets and shared actions. Run `sync-upstream.yml` manually as the first step of WordCell’s monthly update. It mirrors upstream
+`main` and merges it into `wordcell`; there is no scheduled run. When the merge conflicts only with a compat commit (below),
 upstream has made that change itself: the sync reverts the compat commit and merges again. Any
 other conflict fails the run and opens one issue on lennoxmeldrum/wordcell (forks have no issues).
 It needs a `WORDCELL_BOT_TOKEN` secret; see that file's header.
